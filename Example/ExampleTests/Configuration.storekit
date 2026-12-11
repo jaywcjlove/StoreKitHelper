@@ -25,6 +25,14 @@
           "locale" : "en_US"
         }
       ],
+      "offerCodes" : [
+        {
+          "displayPrice" : "0.99",
+          "internalID" : "FEC1C88D",
+          "paymentMode" : "payUpFront",
+          "referenceName" : "终生免费"
+        }
+      ],
       "productID" : "test.lifetime",
       "referenceName" : "Example - Lifetime",
       "type" : "NonConsumable"
@@ -44,6 +52,9 @@
     ],
     "_timeRate" : 0
   },
+  "subscriptionBundleGroups" : [
+
+  ],
   "subscriptionGroups" : [
     {
       "id" : "DD979BE3",
@@ -56,13 +67,22 @@
           "adHocOffers" : [
 
           ],
+          "billingPlans" : [
+            {
+              "billingPlanType" : "BILLED_UPFRONT",
+              "commitmentDisplayPrice" : "0.99",
+              "displayPrice" : "0.99",
+              "internalID" : "9C3AF415",
+              "isEnabled" : true
+            }
+          ],
           "codeOffers" : [
             {
               "billingPlanType" : "BILLED_UPFRONT",
               "eligibility" : [
+                "new",
                 "existing",
-                "expired",
-                "new"
+                "expired"
               ],
               "internalID" : "AB00CA05",
               "isStackable" : true,
@@ -103,8 +123,11 @@
       ]
     }
   ],
+  "subscriptionSuiteGroups" : [
+
+  ],
   "version" : {
-    "major" : 5,
-    "minor" : 0
+    "major" : 6,
+    "minor" : 3
   }
 }
