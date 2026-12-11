@@ -62,6 +62,9 @@ private struct StoreKitHelperOfferCodeRedemptionModifier: ViewModifier {
     @ObservedObject var store: StoreContext
     @State private var productIDsBeforeRedemption: Set<String> = []
     @State private var awaitingOfferCodeUnlock = false
+    #if os(macOS)
+    @State private var macOfferCodeSession = MacOfferCodeRedemptionSession()
+    #endif
 
     func body(content: Content) -> some View {
         offerCodeChrome(content)
@@ -72,15 +75,6 @@ private struct StoreKitHelperOfferCodeRedemptionModifier: ViewModifier {
         #if os(macOS)
         if #available(macOS 15.0, *) {
             observedChrome(content)
-                .background {
-                    MacOfferCodeRedemptionPresenter(
-                        isPresented: store.isShowingOfferCodeRedemption,
-                        onResult: handleMacOfferCodeResult
-                    )
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
         } else {
             content
         }
@@ -170,8 +164,10 @@ private struct StoreKitHelperOfferCodeRedemptionModifier: ViewModifier {
         rememberOfferCodeSnapshotIfNeeded()
         store.noteOfferCodeRedemptionSucceeded()
         await store.handleOfferCodeRedemption(result)
-        if store.isShowingOfferCodeRedemption == false {
-            finishUnlockedOfferCodeSheet()
+        if store.isShowingOfferCodeRedemption == false,
+           dismissPaywallIfOfferCodeUnlocked() == false,
+           store.isResolvingOfferCodeRedemption == false {
+            store.endOfferCodeRedemption()
         }
     }
 
@@ -179,8 +175,18 @@ private struct StoreKitHelperOfferCodeRedemptionModifier: ViewModifier {
         if isPresented {
             productIDsBeforeRedemption = store.purchasedProductIDs
             awaitingOfferCodeUnlock = true
+            #if os(macOS)
+            if #available(macOS 15.0, *) {
+                macOfferCodeSession.present(onResult: handleMacOfferCodeResult)
+            }
+            #endif
             return
         }
+        #if os(macOS)
+        if #available(macOS 15.0, *) {
+            macOfferCodeSession.noteDismissed()
+        }
+        #endif
         dismissPaywallIfOfferCodeUnlocked()
     }
 
@@ -191,7 +197,7 @@ private struct StoreKitHelperOfferCodeRedemptionModifier: ViewModifier {
     }
 
     private func finishUnlockedOfferCodeSheet() {
-        if dismissPaywallIfOfferCodeUnlocked() == false, store.isResolvingOfferCodeRedemption == false {
+        if dismissPaywallIfOfferCodeUnlocked() == false {
             store.endOfferCodeRedemption()
         }
     }

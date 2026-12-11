@@ -460,11 +460,12 @@ public final class StoreContext: ObservableObject {
         storeError = nil
     }
 
-    /// 显示优惠代码兑换面板。只打开系统兑换页，不进入加载。
-    /// 用户直接关掉兑换页时也不进入加载，避免付费墙在关闭过程中被重建。
+    /// 显示优惠代码兑换面板，兑换按钮同时开始转圈。
+    /// 用户直接关掉兑换页时停掉转圈，不把取消当成还在等入账。
     public func presentOfferCodeRedemption() {
         guard isShowingOfferCodeRedemption == false else { return }
         offerRedemptionSessionActive = true
+        isResolvingOfferCodeRedemption = true
         isShowingOfferCodeRedemption = true
     }
 

@@ -20,7 +20,7 @@ struct OfferCodeRedemptionButton: View {
                 store.presentOfferCodeRedemption()
             }, label: {
                 HStack(spacing: 1) {
-                    if store.isResolvingOfferCodeRedemption, store.isShowingOfferCodeRedemption == false {
+                    if store.isResolvingOfferCodeRedemption || store.isShowingOfferCodeRedemption {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: "ticket")

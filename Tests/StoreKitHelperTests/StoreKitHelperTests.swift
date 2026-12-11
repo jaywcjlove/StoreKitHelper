@@ -299,24 +299,24 @@ func testValidateMultiSeatPurchase() {
     #expect(validateMultiSeatPurchase(targetSeatQuantity: 4, purchaserActiveSeats: nil) == .valid)
 }
 
-@Test("Offer-code loading starts after the sheet closes, and a second present is ignored")
-func testOfferCodeLoadingWaitsUntilTheSheetCloses() async {
+@Test("Offer-code button loading starts with the sheet and stops if the user cancels")
+func testOfferCodeLoadingStartsWithTheSheetAndStopsOnCancel() async {
     let store = await StoreContext(productIds: [])
     await MainActor.run {
         store.presentOfferCodeRedemption()
         #expect(store.isShowingOfferCodeRedemption)
-        #expect(store.isResolvingOfferCodeRedemption == false)
+        #expect(store.isResolvingOfferCodeRedemption)
         store.presentOfferCodeRedemption()
         #expect(store.isShowingOfferCodeRedemption)
-        store.beginOfferCodeResolution()
-        #expect(store.isResolvingOfferCodeRedemption)
-        store.endOfferCodeRedemption()
+        let closed = store.noteOfferCodeSheetDismissed(endImmediatelyIfIdle: true)
+        #expect(closed == .idle)
+        #expect(store.isShowingOfferCodeRedemption == false)
         #expect(store.isResolvingOfferCodeRedemption == false)
     }
 }
 
-@Test("Closing the offer-code sheet without redeeming does not start loading")
-func testClosingOfferCodeSheetWithoutRedemptionDoesNotResolve() async {
+@Test("Closing the offer-code sheet without redeeming stops the button loading")
+func testClosingOfferCodeSheetWithoutRedemptionStopsLoading() async {
     let store = await StoreContext(productIds: [])
     await MainActor.run {
         store.presentOfferCodeRedemption()
@@ -327,7 +327,7 @@ func testClosingOfferCodeSheetWithoutRedemptionDoesNotResolve() async {
         #expect(store.storeError == nil)
         store.presentOfferCodeRedemption()
         #expect(store.isShowingOfferCodeRedemption)
-        #expect(store.isResolvingOfferCodeRedemption == false)
+        #expect(store.isResolvingOfferCodeRedemption)
     }
 }
 
