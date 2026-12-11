@@ -33,6 +33,7 @@ public struct StoreKitHelperView: View {
             #endif
             Divider()
             ProductsLoadList(buyingProductID: $buyingProductID)
+                .disabled(store.isResolvingOfferCodeRedemption)
                 .padding(6)
             Divider()
             HStack {
@@ -40,7 +41,7 @@ public struct StoreKitHelperView: View {
                 RestorePurchasesButton(restoringPurchase: $restoringPurchase)
             }
             .padding(.vertical, 10)
-            .disabled(buyingProductID != nil || store.isLoading)
+            .disabled(buyingProductID != nil || store.isLoading || store.isResolvingOfferCodeRedemption)
         }
         .frame(minWidth: 230)
         .frame(maxWidth: .infinity)

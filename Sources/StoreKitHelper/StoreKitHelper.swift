@@ -126,6 +126,104 @@ func mergeEntitlements(
     )
 }
 
+enum OfferCodeRedemptionAcceptance: Equatable {
+    /// 兑换页已关闭，商品已写入已购买，可以立刻关付费弹窗。
+    case dismissNow
+    /// 兑换页还开着，商品先记着，等页面关闭再关付费弹窗。
+    case waitingForSheet
+    /// 交易无效，或这次兑换没有带来权益。
+    case rejected
+}
+
+/// macOS 上一次系统兑换调用的结果。用户关掉窗口也走 `.failed`。
+enum OfferCodeSheetResult {
+    case transaction(VerificationResult<StoreKit.Transaction>)
+    case successWithoutTransaction
+    case failed(Error)
+}
+
+/// 系统兑换页收起之后，付费墙该做什么。
+enum OfferCodeSheetCloseAction: Equatable {
+    /// 待入账商品已经写入已购买，可以关付费弹窗。
+    case unlock
+    /// 兑换成功但商品还没到，按钮上显示加载。
+    case resolve
+    /// 用户取消，或没有新的权益。不要显示加载。
+    case idle
+}
+
+/// 关掉兑换页时不要因为「还在等」就盖过已经入账的结果。
+func offerCodeSheetCloseAction(
+    grantedPendingProducts: Bool,
+    isWaitingForEntitlement: Bool
+) -> OfferCodeSheetCloseAction {
+    if grantedPendingProducts {
+        return .unlock
+    }
+    if isWaitingForEntitlement {
+        return .resolve
+    }
+    return .idle
+}
+
+/// 一次「打开」只弹出一个系统兑换页。关掉之后必须先看到 `false`，下一次 `true` 才能再弹。
+/// 兑换页还没返回时，绑定如果仍是 `true`，不能再弹第二个。
+struct OfferCodePresentationGate {
+    private var isPresented = false
+    private var inFlight = false
+    private var consumed = false
+
+    var isWaitingToPresent: Bool {
+        isPresented && consumed == false && inFlight == false
+    }
+
+    /// 返回 `true` 时调用方才去打开系统兑换页。
+    mutating func poll(isPresented: Bool, canPresentNow: Bool) -> Bool {
+        if isPresented == false {
+            self.isPresented = false
+            if inFlight == false {
+                consumed = false
+            }
+            return false
+        }
+        self.isPresented = true
+        guard consumed == false, inFlight == false, canPresentNow else { return false }
+        inFlight = true
+        consumed = true
+        return true
+    }
+
+    mutating func presentationDidFinish() {
+        inFlight = false
+        if isPresented == false {
+            consumed = false
+        }
+    }
+
+    /// 窗口一直没准备好。这次请求作废，直到绑定回到 `false`。
+    mutating func abandon() {
+        inFlight = false
+        consumed = true
+    }
+}
+
+/// 兑换刚完成时不等订阅状态。退款、升级和已经过期的交易不入账。
+func offerCodeRedemptionIsEntitled(
+    isConsumable: Bool,
+    isRevoked: Bool,
+    isUpgraded: Bool,
+    isAssignmentRevoked: Bool,
+    expirationDate: Date?,
+    now: Date
+) -> Bool {
+    guard isConsumable == false else { return false }
+    guard isRevoked == false, isUpgraded == false, isAssignmentRevoked == false else { return false }
+    if let expirationDate {
+        return expirationDate > now
+    }
+    return true
+}
+
 // MARK: - StoreContext
 
 /// StoreKit 上下文，用于管理应用内购买状态
@@ -151,6 +249,8 @@ public final class StoreContext: ObservableObject {
     @Published public var isShowingPurchasePopup: Bool = false
     /// 是否显示优惠代码兑换面板
     @Published public var isShowingOfferCodeRedemption: Bool = false
+    /// 兑换页已关闭，正在等待权益入账。付费弹窗用它显示加载。
+    @Published var isResolvingOfferCodeRedemption = false
     
     // MARK: - Computed Properties
     
@@ -187,6 +287,12 @@ public final class StoreContext: ObservableObject {
     /// 本进程刚验过、权益扫描可能还没读到的多名额交易。
     private var sessionSeatFacts: [SeatTransactionFact] = []
     private var shouldRefreshPurchasedProductsAfterOfferCodeRedemption = false
+    /// 从点击兑换到入账或失败。交易迟到时仍走快速入账，不拿订阅状态卡住关窗。
+    private var offerRedemptionSessionActive = false
+    private var offerRedemptionTimeout: Task<Void, Never>?
+    /// 取消「兑换页刚关上、结果还没到」的延迟收尾。成功或再次关闭都会加一。
+    private var offerSheetCloseEpoch: UInt64 = 0
+    private var offerSheetIdleEnd: Task<Void, Never>?
     
     // MARK: - Initialization
     /// 初始化 StoreContext
@@ -217,6 +323,8 @@ public final class StoreContext: ObservableObject {
         transactionListener?.cancel()
         entitlementRetryTask?.cancel()
         entitlementRefreshTail?.cancel()
+        offerRedemptionTimeout?.cancel()
+        offerSheetIdleEnd?.cancel()
         if let activationObserver {
             NotificationCenter.default.removeObserver(activationObserver)
         }
@@ -352,22 +460,150 @@ public final class StoreContext: ObservableObject {
         storeError = nil
     }
 
-    /// 显示优惠代码兑换面板
+    /// 显示优惠代码兑换面板。只打开系统兑换页，不进入加载。
+    /// 用户直接关掉兑换页时也不进入加载，避免付费墙在关闭过程中被重建。
     public func presentOfferCodeRedemption() {
+        guard isShowingOfferCodeRedemption == false else { return }
+        offerRedemptionSessionActive = true
         isShowingOfferCodeRedemption = true
     }
 
-    /// 更新优惠代码兑换面板显示状态
-    func setOfferCodeRedemptionPresented(_ isPresented: Bool) {
+    /// 兑换页已关闭但商品还没入账。重新开始倒计时，加载保持显示。
+    func beginOfferCodeResolution() {
+        cancelIdleOfferCodeEnd()
+        offerRedemptionSessionActive = true
+        isResolvingOfferCodeRedemption = true
+        offerRedemptionTimeout?.cancel()
+        offerRedemptionTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, Task.isCancelled == false else { return }
+            self.endOfferCodeRedemption()
+        }
+    }
+
+    /// 兑换结束。关掉加载，稍后的交易不再当成这次兑换。
+    func endOfferCodeRedemption() {
+        offerRedemptionTimeout?.cancel()
+        offerRedemptionTimeout = nil
+        offerSheetIdleEnd?.cancel()
+        offerSheetIdleEnd = nil
+        offerRedemptionSessionActive = false
+        if isResolvingOfferCodeRedemption {
+            isResolvingOfferCodeRedemption = false
+        }
+    }
+
+    /// 这次兑换已经有成功信号。别再把刚才的关闭当成用户取消。
+    func noteOfferCodeRedemptionSucceeded() {
+        cancelIdleOfferCodeEnd()
+        offerRedemptionSessionActive = true
+    }
+
+    /// 更新优惠代码兑换面板显示状态。
+    /// 兑换页开始关闭且已有待入账商品时，立刻写入已购买并返回 `true`，方便付费弹窗同一帧关掉。
+    @discardableResult
+    func setOfferCodeRedemptionPresented(_ isPresented: Bool) -> Bool {
+        guard isShowingOfferCodeRedemption != isPresented else { return false }
         isShowingOfferCodeRedemption = isPresented
         guard isPresented == false,
-              shouldRefreshPurchasedProductsAfterOfferCodeRedemption == true else {
-            return
+              shouldRefreshPurchasedProductsAfterOfferCodeRedemption || pendingOfferProductIDs.isEmpty == false else {
+            return false
         }
 
-        Task {
-            await refreshPurchasedProductsAfterOfferCodeRedemption()
+        let pendingProductIDs = pendingOfferProductIDs
+        guard pendingProductIDs.isEmpty == false else {
+            Task {
+                await refreshPurchasedProductsAfterOfferCodeRedemption()
+            }
+            return false
         }
+
+        shouldRefreshPurchasedProductsAfterOfferCodeRedemption = false
+        pendingOfferProductIDs = []
+        for productID in pendingProductIDs {
+            grantVerifiedPurchase(productID)
+        }
+        Task {
+            await updatePurchasedProducts()
+        }
+        return true
+    }
+
+    /// 系统兑换调用已经返回。成功才入账；用户取消不显示加载，也不当成购买失败。
+    func resolveOfferCodeSheet(_ result: OfferCodeSheetResult) -> OfferCodeSheetCloseAction {
+        switch result {
+        case .transaction(let verification):
+            noteOfferCodeRedemptionSucceeded()
+            _ = acceptOfferCodeRedemption(verification)
+            return noteOfferCodeSheetDismissed(endImmediatelyIfIdle: true)
+        case .successWithoutTransaction:
+            noteOfferCodeRedemptionSucceeded()
+            shouldRefreshPurchasedProductsAfterOfferCodeRedemption = true
+            storeError = nil
+            return noteOfferCodeSheetDismissed(endImmediatelyIfIdle: true)
+        case .failed(let error):
+            return failOfferCodeSheet(error)
+        }
+    }
+
+    /// 兑换页绑定变成 `false`。还没有成功信号时不要显示加载。
+    /// `endImmediatelyIfIdle` 用于已经拿到结果的平台。SwiftUI 回调可能晚一拍，那种关闭先等结果。
+    func noteOfferCodeSheetDismissed(endImmediatelyIfIdle: Bool) -> OfferCodeSheetCloseAction {
+        cancelIdleOfferCodeEnd()
+        let epoch = offerSheetCloseEpoch
+        let granted = setOfferCodeRedemptionPresented(false)
+        let action = offerCodeSheetCloseAction(
+            grantedPendingProducts: granted,
+            isWaitingForEntitlement: shouldRefreshPurchasedProductsAfterOfferCodeRedemption
+                || pendingOfferProductIDs.isEmpty == false
+        )
+        switch action {
+        case .unlock:
+            return .unlock
+        case .resolve:
+            beginOfferCodeResolution()
+            return .resolve
+        case .idle:
+            guard endImmediatelyIfIdle == false else {
+                endOfferCodeRedemption()
+                return .idle
+            }
+            offerSheetIdleEnd = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard let self, Task.isCancelled == false else { return }
+                guard epoch == self.offerSheetCloseEpoch else { return }
+                guard self.isShowingOfferCodeRedemption == false else { return }
+                guard self.pendingOfferProductIDs.isEmpty else { return }
+                guard self.shouldRefreshPurchasedProductsAfterOfferCodeRedemption == false else { return }
+                guard self.isResolvingOfferCodeRedemption == false else { return }
+                self.endOfferCodeRedemption()
+            }
+            return .idle
+        }
+    }
+
+    /// 兑换页以失败或取消结束。已经记下的成功不在这里清掉。
+    func failOfferCodeSheet(_ error: Error) -> OfferCodeSheetCloseAction {
+        let waiting = shouldRefreshPurchasedProductsAfterOfferCodeRedemption
+            || pendingOfferProductIDs.isEmpty == false
+        if waiting {
+            return noteOfferCodeSheetDismissed(endImmediatelyIfIdle: false)
+        }
+        cancelIdleOfferCodeEnd()
+        if isShowingOfferCodeRedemption {
+            isShowingOfferCodeRedemption = false
+        }
+        if isStoreKitCancellation(error) == false {
+            storeError = .purchaseFailed(error)
+        }
+        endOfferCodeRedemption()
+        return .idle
+    }
+
+    private func cancelIdleOfferCodeEnd() {
+        offerSheetCloseEpoch &+= 1
+        offerSheetIdleEnd?.cancel()
+        offerSheetIdleEnd = nil
     }
 
     /// 重新同步当前有效购买
@@ -375,18 +611,40 @@ public final class StoreContext: ObservableObject {
         await updatePurchasedProducts()
     }
 
+    /// 新系统兑换回调直接带交易。先入账，不等订阅状态。
+    /// 兑换页还开着时只记账，等页面关闭再关付费弹窗。
+    func acceptOfferCodeRedemption(
+        _ verification: VerificationResult<StoreKit.Transaction>
+    ) -> OfferCodeRedemptionAcceptance {
+        guard let transaction = checkVerified(verification) else { return .rejected }
+        let acceptance = recordOfferCodeTransaction(transaction)
+        Task { [weak self] in
+            await self?.finishRecordedOfferCodeTransaction(
+                transaction,
+                recorded: acceptance != .rejected
+            )
+        }
+        return acceptance
+    }
+
     /// 处理优惠代码兑换面板的完成结果
     public func handleOfferCodeRedemption(_ result: Result<Void, Error>) async {
         switch result {
         case .success:
             storeError = nil
-            if isShowingOfferCodeRedemption == true {
-                shouldRefreshPurchasedProductsAfterOfferCodeRedemption = true
-            } else {
-                await updatePurchasedProducts()
+            noteOfferCodeRedemptionSucceeded()
+            shouldRefreshPurchasedProductsAfterOfferCodeRedemption = true
+            guard isShowingOfferCodeRedemption == false else { return }
+            beginOfferCodeResolution()
+            Task {
+                await refreshPurchasedProductsAfterOfferCodeRedemption()
             }
         case .failure(let error):
-            storeError = .purchaseFailed(error)
+            if isStoreKitCancellation(error) {
+                _ = failOfferCodeSheet(error)
+            } else {
+                storeError = .purchaseFailed(error)
+            }
         }
     }
     
@@ -449,21 +707,37 @@ public final class StoreContext: ObservableObject {
             return
         }
 
-        let entitled = await isTransactionEntitled(transaction)
-        guard isShowingOfferCodeRedemption == false else {
-            if entitled {
-                verifiedThisSession.insert(transaction.productID)
-                pendingOfferProductIDs.insert(transaction.productID)
-                await rememberSeatFact(from: transaction)
-            } else {
-                forgetSeatFact(transactionID: transaction.id)
-                revokeVerifiedPurchase(transaction.productID)
+        let inOfferRedemption = isShowingOfferCodeRedemption
+            || shouldRefreshPurchasedProductsAfterOfferCodeRedemption
+            || offerRedemptionSessionActive
+        if inOfferRedemption, isOfferCodeTransactionEntitled(transaction) {
+            // 订阅状态要等网络，不能挡在关弹窗前面。先按交易本身入账，状态稍后再核对。
+            let acceptance = recordOfferCodeTransaction(transaction)
+            Task { [weak self] in
+                await self?.finishRecordedOfferCodeTransaction(
+                    transaction,
+                    recorded: acceptance != .rejected
+                )
             }
-            shouldRefreshPurchasedProductsAfterOfferCodeRedemption = true
-            await transaction.finish()
             return
         }
 
+        if isShowingOfferCodeRedemption {
+            let entitled = await isTransactionEntitled(transaction)
+            if entitled {
+                _ = recordOfferCodeTransaction(transaction)
+                Task { [weak self] in
+                    await self?.finishRecordedOfferCodeTransaction(transaction, recorded: true)
+                }
+            } else {
+                forgetSeatFact(transactionID: transaction.id)
+                revokeVerifiedPurchase(transaction.productID)
+                await transaction.finish()
+            }
+            return
+        }
+
+        let entitled = await isTransactionEntitled(transaction)
         if entitled {
             grantVerifiedPurchase(transaction.productID)
             await rememberSeatFact(from: transaction)
@@ -486,6 +760,59 @@ public final class StoreContext: ObservableObject {
         case .verified(let safe):
             return safe
         }
+    }
+
+    /// 兑换页还开着时先记到待入账，避免付费墙在系统弹窗底下被收起。
+    private func recordOfferCodeTransaction(
+        _ transaction: StoreKit.Transaction
+    ) -> OfferCodeRedemptionAcceptance {
+        guard isOfferCodeTransactionEntitled(transaction) else { return .rejected }
+        let productID = transaction.productID
+        if isShowingOfferCodeRedemption {
+            verifiedThisSession.insert(productID)
+            pendingOfferProductIDs.insert(productID)
+            shouldRefreshPurchasedProductsAfterOfferCodeRedemption = true
+            return .waitingForSheet
+        }
+        grantVerifiedPurchase(productID)
+        storeError = nil
+        return .dismissNow
+    }
+
+    private func finishRecordedOfferCodeTransaction(
+        _ transaction: StoreKit.Transaction,
+        recorded: Bool
+    ) async {
+        if recorded {
+            await rememberSeatFact(from: transaction)
+            if await isTransactionEntitled(transaction) == false {
+                pendingOfferProductIDs.remove(transaction.productID)
+                if isShowingOfferCodeRedemption == false {
+                    revokeVerifiedPurchase(transaction.productID)
+                }
+            }
+        }
+        await transaction.finish()
+        if recorded {
+            await updatePurchasedProducts()
+        }
+    }
+
+    private func isOfferCodeTransactionEntitled(_ transaction: StoreKit.Transaction) -> Bool {
+        let isAssignmentRevoked: Bool
+        if #available(iOS 26.4, macOS 26.4, tvOS 26.4, watchOS 26.4, visionOS 26.4, *) {
+            isAssignmentRevoked = transaction.revocationType == .assignmentRevocation
+        } else {
+            isAssignmentRevoked = false
+        }
+        return offerCodeRedemptionIsEntitled(
+            isConsumable: transaction.productType == .consumable,
+            isRevoked: transaction.revocationDate != nil,
+            isUpgraded: transaction.isUpgraded,
+            isAssignmentRevoked: isAssignmentRevoked,
+            expirationDate: transaction.expirationDate,
+            now: Date()
+        )
     }
 
     private func refreshPurchasedProductsAfterOfferCodeRedemption() async {
@@ -814,6 +1141,9 @@ public final class StoreContext: ObservableObject {
             return true
         }
         let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
+            return true
+        }
         return nsError.domain == SKError.errorDomain
             && nsError.code == SKError.Code.paymentCancelled.rawValue
     }

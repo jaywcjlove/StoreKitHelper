@@ -61,7 +61,7 @@ public struct StoreKitHelperSelectionView: View {
                         period: period,
                         unit: unit
                     )
-                    .disabled(buyingProductID != nil)
+                    .disabled(buyingProductID != nil || store.isResolvingOfferCodeRedemption)
                 }
             }
             .padding(6)
@@ -96,12 +96,12 @@ public struct StoreKitHelperSelectionView: View {
                     .tint(.accentColor)
                     RestorePurchasesButton(restoringPurchase: $restoringPurchase)
                 }
-                .disabled(buyingProductID != nil || store.isLoading)
+                .disabled(buyingProductID != nil || store.isLoading || store.isResolvingOfferCodeRedemption)
             }
             .padding(.trailing, 6)
             .padding(.vertical, 10)
             OfferCodeRedemptionButton()
-                .disabled(buyingProductID != nil || store.isLoading)
+                .disabled(buyingProductID != nil || store.isLoading || store.isResolvingOfferCodeRedemption)
                 .padding(.bottom, 8)
         }
         .onAppear() {

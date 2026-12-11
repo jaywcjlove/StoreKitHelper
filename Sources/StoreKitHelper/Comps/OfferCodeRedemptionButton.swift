@@ -20,16 +20,21 @@ struct OfferCodeRedemptionButton: View {
                 store.presentOfferCodeRedemption()
             }, label: {
                 HStack(spacing: 1) {
-                    Image(systemName: "ticket")
+                    if store.isResolvingOfferCodeRedemption, store.isShowingOfferCodeRedemption == false {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "ticket")
 #if os(macOS)
-                        .font(.system(size: 12))
+                            .font(.system(size: 12))
 #endif
+                    }
                     Text("redeem_offer_code", bundle: .module)
                 }
             })
 #if os(macOS)
             .buttonStyle(.link)
 #endif
+            .disabled(store.isShowingOfferCodeRedemption || store.isResolvingOfferCodeRedemption)
             .environment(\.locale, locale)
         }
         #endif

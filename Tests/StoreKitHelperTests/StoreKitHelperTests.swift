@@ -299,6 +299,195 @@ func testValidateMultiSeatPurchase() {
     #expect(validateMultiSeatPurchase(targetSeatQuantity: 4, purchaserActiveSeats: nil) == .valid)
 }
 
+@Test("Offer-code loading starts after the sheet closes, and a second present is ignored")
+func testOfferCodeLoadingWaitsUntilTheSheetCloses() async {
+    let store = await StoreContext(productIds: [])
+    await MainActor.run {
+        store.presentOfferCodeRedemption()
+        #expect(store.isShowingOfferCodeRedemption)
+        #expect(store.isResolvingOfferCodeRedemption == false)
+        store.presentOfferCodeRedemption()
+        #expect(store.isShowingOfferCodeRedemption)
+        store.beginOfferCodeResolution()
+        #expect(store.isResolvingOfferCodeRedemption)
+        store.endOfferCodeRedemption()
+        #expect(store.isResolvingOfferCodeRedemption == false)
+    }
+}
+
+@Test("Closing the offer-code sheet without redeeming does not start loading")
+func testClosingOfferCodeSheetWithoutRedemptionDoesNotResolve() async {
+    let store = await StoreContext(productIds: [])
+    await MainActor.run {
+        store.presentOfferCodeRedemption()
+        let closed = store.noteOfferCodeSheetDismissed(endImmediatelyIfIdle: true)
+        #expect(closed == .idle)
+        #expect(store.isShowingOfferCodeRedemption == false)
+        #expect(store.isResolvingOfferCodeRedemption == false)
+        #expect(store.storeError == nil)
+        store.presentOfferCodeRedemption()
+        #expect(store.isShowingOfferCodeRedemption)
+        #expect(store.isResolvingOfferCodeRedemption == false)
+    }
+}
+
+@Test("Cancelling the offer-code sheet is not a purchase failure")
+func testCancellingOfferCodeSheetDoesNotFailThePurchase() async {
+    let store = await StoreContext(productIds: [])
+    await MainActor.run {
+        store.presentOfferCodeRedemption()
+        let closed = store.failOfferCodeSheet(StoreKit.StoreKitError.userCancelled)
+        #expect(closed == .idle)
+        #expect(store.isShowingOfferCodeRedemption == false)
+        #expect(store.isResolvingOfferCodeRedemption == false)
+        #expect(store.storeError == nil)
+        let cocoaCancel = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+        store.presentOfferCodeRedemption()
+        #expect(store.failOfferCodeSheet(cocoaCancel) == .idle)
+        #expect(store.storeError == nil)
+    }
+}
+
+@Test("A closed offer sheet only loads when a redemption is still outstanding")
+func testOfferCodeSheetCloseAction() {
+    #expect(offerCodeSheetCloseAction(
+        grantedPendingProducts: false,
+        isWaitingForEntitlement: false
+    ) == .idle)
+    #expect(offerCodeSheetCloseAction(
+        grantedPendingProducts: true,
+        isWaitingForEntitlement: false
+    ) == .unlock)
+    #expect(offerCodeSheetCloseAction(
+        grantedPendingProducts: false,
+        isWaitingForEntitlement: true
+    ) == .resolve)
+    #expect(offerCodeSheetCloseAction(
+        grantedPendingProducts: true,
+        isWaitingForEntitlement: true
+    ) == .unlock)
+}
+
+@Test("Each offer-code open presents once, including after the sheet is dismissed")
+func testOfferCodePresentationGatePresentsOncePerOpen() {
+    var gate = OfferCodePresentationGate()
+    #expect(gate.poll(isPresented: false, canPresentNow: true) == false)
+    let firstOpen = gate.poll(isPresented: true, canPresentNow: true)
+    #expect(firstOpen)
+    #expect(gate.poll(isPresented: true, canPresentNow: true) == false)
+    gate.presentationDidFinish()
+    #expect(gate.poll(isPresented: true, canPresentNow: true) == false)
+    #expect(gate.poll(isPresented: false, canPresentNow: true) == false)
+    let secondOpen = gate.poll(isPresented: true, canPresentNow: true)
+    #expect(secondOpen)
+    #expect(gate.poll(isPresented: false, canPresentNow: true) == false)
+    gate.presentationDidFinish()
+    let thirdOpen = gate.poll(isPresented: true, canPresentNow: true)
+    #expect(thirdOpen)
+    #expect(gate.poll(isPresented: true, canPresentNow: true) == false)
+}
+
+@Test("A fresh offer-code transaction unlocks without waiting for subscription status")
+func testOfferCodeRedemptionEntitlementDoesNotNeedSubscriptionStatus() {
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+    #expect(offerCodeRedemptionIsEntitled(
+        isConsumable: false,
+        isRevoked: false,
+        isUpgraded: false,
+        isAssignmentRevoked: false,
+        expirationDate: nil,
+        now: now
+    ))
+    #expect(offerCodeRedemptionIsEntitled(
+        isConsumable: false,
+        isRevoked: false,
+        isUpgraded: false,
+        isAssignmentRevoked: false,
+        expirationDate: now.addingTimeInterval(60),
+        now: now
+    ))
+    #expect(offerCodeRedemptionIsEntitled(
+        isConsumable: true,
+        isRevoked: false,
+        isUpgraded: false,
+        isAssignmentRevoked: false,
+        expirationDate: nil,
+        now: now
+    ) == false)
+    #expect(offerCodeRedemptionIsEntitled(
+        isConsumable: false,
+        isRevoked: true,
+        isUpgraded: false,
+        isAssignmentRevoked: false,
+        expirationDate: nil,
+        now: now
+    ) == false)
+    #expect(offerCodeRedemptionIsEntitled(
+        isConsumable: false,
+        isRevoked: false,
+        isUpgraded: true,
+        isAssignmentRevoked: false,
+        expirationDate: nil,
+        now: now
+    ) == false)
+    #expect(offerCodeRedemptionIsEntitled(
+        isConsumable: false,
+        isRevoked: false,
+        isUpgraded: false,
+        isAssignmentRevoked: true,
+        expirationDate: nil,
+        now: now
+    ) == false)
+    #expect(offerCodeRedemptionIsEntitled(
+        isConsumable: false,
+        isRevoked: false,
+        isUpgraded: false,
+        isAssignmentRevoked: false,
+        expirationDate: now.addingTimeInterval(-1),
+        now: now
+    ) == false)
+}
+
+@Test("Offer code redemption dismisses the paywall only after a new product unlocks")
+func testOfferCodeRedemptionDismissesPaywallAfterNewProduct() {
+    #expect(shouldDismissPaywallAfterOfferCodeRedemption(
+        isAwaitingUnlock: true,
+        isRedemptionSheetPresented: true,
+        productIDsBeforeRedemption: [],
+        purchasedProductIDs: ["pro"]
+    ) == false)
+    #expect(shouldDismissPaywallAfterOfferCodeRedemption(
+        isAwaitingUnlock: false,
+        isRedemptionSheetPresented: false,
+        productIDsBeforeRedemption: [],
+        purchasedProductIDs: ["pro"]
+    ) == false)
+    #expect(shouldDismissPaywallAfterOfferCodeRedemption(
+        isAwaitingUnlock: true,
+        isRedemptionSheetPresented: false,
+        productIDsBeforeRedemption: [],
+        purchasedProductIDs: []
+    ) == false)
+    #expect(shouldDismissPaywallAfterOfferCodeRedemption(
+        isAwaitingUnlock: true,
+        isRedemptionSheetPresented: false,
+        productIDsBeforeRedemption: ["basic"],
+        purchasedProductIDs: ["basic"]
+    ) == false)
+    #expect(shouldDismissPaywallAfterOfferCodeRedemption(
+        isAwaitingUnlock: true,
+        isRedemptionSheetPresented: false,
+        productIDsBeforeRedemption: [],
+        purchasedProductIDs: ["pro"]
+    ) == true)
+    #expect(shouldDismissPaywallAfterOfferCodeRedemption(
+        isAwaitingUnlock: true,
+        isRedemptionSheetPresented: false,
+        productIDsBeforeRedemption: ["basic"],
+        purchasedProductIDs: ["basic", "pro"]
+    ) == true)
+}
+
 @Test("Multi-seat purchase options are StoreKit's seats option, or absent on this SDK")
 func testMultiSeatPurchaseOptionsDoNotFallBackToQuantity() {
     let options = resolvedMultiSeatPurchaseOptions(seats: 12, suppressInvitationSheet: true)
