@@ -32,9 +32,14 @@ struct RestorePurchasesButton: View {
                 }
             }
         }, label: {
-            HStack {
+            HStack(spacing: 1) {
                 if restoringPurchase {
                     ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+#if os(macOS)
+                        .font(.system(size: 12))
+#endif
                 }
                 Text("restore_purchases", bundle: .module)
             }
